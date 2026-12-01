@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# gsconsole — Google Search Console helper for Claude Code (curl-first)
+# Auth: service account key file -> sign a JWT -> exchange for a short-lived access token per call.
+# Default key: ~/.config/gsconsole/sa.json. Requires: curl, jq, openssl. Key is per-machine, DO NOT commit.
+set -euo pipefail
+
+SCOPES="https://www.googleapis.com/auth/webmasters"
+API="https://searchconsole.googleapis.com"
+KEY="${GSC_KEY:-$HOME/.config/gsconsole/sa.json}"
+[ -f "$KEY" ] || { echo "gsconsole: key file not found '$KEY' (set GSC_KEY)" >&2; exit 1; }
+
+_b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+
+_token() {
+  local iss iat exp header claims sig
+  iss=$(jq -r .client_email "$KEY")
+  iat=$(date +%s); exp=$((iat + 3600))
+  header=$(printf '{"alg":"RS256","typ":"JWT"}' | _b64url)
+  claims=$(printf '{"iss":"%s","scope":"%s","aud":"https://oauth2.googleapis.com/token","iat":%s,"exp":%s}' \
+    "$iss" "$SCOPES" "$iat" "$exp" | _b64url)
+  sig=$(printf '%s.%s' "$header" "$claims" \
+    | openssl dgst -sha256 -sign <(jq -r .private_key "$KEY") -binary | _b64url)
+  curl -s -X POST https://oauth2.googleapis.com/token \
+    -d grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer \
+    --data-urlencode "assertion=$header.$claims.$sig" | jq -r .access_token
+}
+
+_req() {
+  local m="$1" url="$2" body="${3:-}"
+  if [ -n "$body" ]; then
+    curl -s -X "$m" "$url" -H "Authorization: Bearer $(_token)" -H "Content-Type: application/json" -d "$body"
+  else
+    curl -s -X "$m" "$url" -H "Authorization: Bearer $(_token)"
+  fi
+}
+
+# Property: "sc-domain:example.com" (domain property) or "https://example.com/" (URL-prefix property)
+_enc() { jq -rn --arg s "$1" '$s|@uri'; }
+_site() { echo "$API/webmasters/v3/sites/$(_enc "$1")"; }
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  whoami) jq -r .client_email "$KEY" ;;
+  token)  _token ;;
+
+  # --- properties ---
+  sites)       _req GET "$API/webmasters/v3/sites" ;;
+  site)        _req GET "$(_site "$1")" ;;
+  site-add)    _req PUT "$(_site "$1")" ;;
+  site-remove) _req DELETE "$(_site "$1")" ;;
+
+  # --- performance --- query <SITE> <START> <END> [DIMS=query] [LIMIT=100]
+  query)
+    dims=$(jq -cn --arg d "${4:-query}" '$d|split(",")')
+    _req POST "$(_site "$1")/searchAnalytics/query" \
+      "{\"startDate\":\"$2\",\"endDate\":\"$3\",\"dimensions\":$dims,\"rowLimit\":${5:-100}}" ;;
+
+  # --- index status --- inspect <SITE> <URL>
+  inspect)
+    _req POST "$API/v1/urlInspection/index:inspect" \
+      "$(jq -cn --arg s "$1" --arg u "$2" '{siteUrl:$s,inspectionUrl:$u}')" ;;
+
+  # --- sitemaps ---
+  sitemaps)        _req GET    "$(_site "$1")/sitemaps" ;;
+  sitemap-submit)  _req PUT    "$(_site "$1")/sitemaps/$(_enc "$2")" ;;
+  sitemap-delete)  _req DELETE "$(_site "$1")/sitemaps/$(_enc "$2")" ;;
+
+  # --- full power --- api <METHOD> <PATH|URL> [BODY]
+  api)
+    case "$2" in
+      http*) url="$2" ;;
+      /*)    url="$API$2" ;;
+      *)     url="$API/webmasters/v3/$2" ;;
+    esac
+    _req "$1" "$url" "${3:-}" ;;
+
+  *) cat <<USAGE
+gsconsole — Google Search Console via a service account key (curl-first)
+
+SITE is a property id: 'sc-domain:example.com' (domain) or 'https://example.com/' (URL prefix).
+
+Properties:
+  gsconsole sites                         list properties the SA can see
+  gsconsole site        <SITE>            property + permission level
+  gsconsole site-add    <SITE>            add a property (still needs DNS/HTML verification)
+  gsconsole site-remove <SITE>
+
+Performance:
+  gsconsole query <SITE> <START> <END> [DIMS] [LIMIT]
+      DIMS comma list: query,page,country,device,date,searchAppearance (default query)
+      e.g.: gsconsole query sc-domain:example.com 2026-10-01 2026-10-31 page 50
+
+Index:
+  gsconsole inspect <SITE> <URL>          URL Inspection (index status, canonical, last crawl)
+
+Sitemaps:
+  gsconsole sitemaps       <SITE>
+  gsconsole sitemap-submit <SITE> <SITEMAP_URL>
+  gsconsole sitemap-delete <SITE> <SITEMAP_URL>
+
+Full API:
+  gsconsole api <METHOD> <PATH|URL> ['<BODY>']
+      PATH without leading '/' -> $API/webmasters/v3/<PATH>
+      PATH with leading '/'    -> $API<PATH>
+      full URL                 -> as-is
+
+Utils:
+  gsconsole whoami   SA email — add it in Search Console > Settings > Users and permissions (Full)
+  gsconsole token    access token for manual curl
+
+Config (env):
+  GSC_KEY   key file (default: ~/.config/gsconsole/sa.json)
+
+Docs: developers.google.com/webmaster-tools/v1/api_reference_index
+USAGE
+    ;;
+esac
